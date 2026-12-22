@@ -23,6 +23,16 @@ def _response(status_code: int, payload: object | None = None) -> Mock:
     return response
 
 
+@pytest.fixture(autouse=True)
+def _stub_resolve_user_id(monkeypatch):
+    """旧 characterization 只看既有重试语义；数字 ID 解析由迁移新测试覆盖。"""
+
+    async def _fake_resolve(self, username):
+        return Success("123456")
+
+    monkeypatch.setattr(TwitterClient, "_resolve_user_id", _fake_resolve)
+
+
 @pytest.mark.asyncio
 async def test_tc_build_433_account_info_keeps_two_local_retries(
     test_settings,
@@ -42,7 +52,9 @@ async def test_tc_build_433_account_info_keeps_two_local_retries(
     assert result.failure().message == "API 错误 500: 已达到最大重试次数"
     assert http_client.get.await_count == 3
     assert [call.args[0] for call in sleep.await_args_list] == [1, 2]
-    http_client.get.assert_awaited_with("https://api.twitterapi.io/oapi/my/info")
+    http_client.get.assert_awaited_with(
+        "https://api.tweetapi.com/tw-v2/account/usage"
+    )
 
 
 @pytest.mark.asyncio
@@ -67,7 +79,7 @@ async def test_tc_build_434_user_info_retry_backoff_without_circuit_breaker(
     assert http_client.get.await_count == 3
     assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5]
     http_client.get.assert_awaited_with(
-        "/user/batch_info_by_ids",
+        "/user/by-ids",
         params={"userIds": "10,20"},
     )
     success.assert_not_called()

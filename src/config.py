@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     # X 平台 API 配置
     twitter_api_key: str = Field(..., description="X 平台 API 密钥")
     twitter_base_url: str = Field(
-        default="https://api.twitterapi.io/twitter", description="TwitterAPI.io 基础地址"
+        default="https://api.tweetapi.com/tw-v2", description="TweetAPI 基础地址"
     )
 
     # 抓取器配置
@@ -153,12 +153,13 @@ class Settings(BaseSettings):
         default=200, ge=1, le=1000, description="Feed API 单次最大返回推文数量"
     )
 
-    # TwitterAPI.io 余额告警阈值（按 recharge_credits 数值，返回推文按 15 credits/条计费）
+    # 余额告警阈值：旧 credits 时代默认，Q-04 未裁，不得当作 API units 已校准值。
+    # 数值保持 50000 / 10000 不变，待 OWNER 裁决后再校准；这里只改注释，不改数值。
     twitter_balance_warning_threshold: int = Field(
-        default=50000, ge=0, description="余额低于此值时前端显示黄色告警（默认约 12 天用量）"
+        default=50000, ge=0, description="余额低于此值时前端显示黄色告警（旧 credits 时代默认，Q-04 未裁）"
     )
     twitter_balance_danger_threshold: int = Field(
-        default=10000, ge=0, description="余额低于此值时前端显示红色告警（默认约 2.5 天用量）"
+        default=10000, ge=0, description="余额低于此值时前端显示红色告警（旧 credits 时代默认，Q-04 未裁）"
     )
 
     model_config = SettingsConfigDict(

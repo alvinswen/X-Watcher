@@ -24,8 +24,8 @@ async function fetchBalance(force = false, silent = true) {
       fetched_at: null,
       source: "error",
       error: e instanceof Error ? e.message : String(e),
-      warning_threshold: 50000,
-      danger_threshold: 10000,
+      warning_threshold: null,
+      danger_threshold: null,
     }
   } finally {
     loading.value = false
@@ -45,6 +45,7 @@ async function manualRefresh() {
 const level = computed<"normal" | "warning" | "danger" | "unknown">(() => {
   const b = balance.value
   if (!b || b.recharge_credits === null) return "unknown"
+  if (b.warning_threshold === null || b.danger_threshold === null) return "unknown"
   if (b.recharge_credits < b.danger_threshold) return "danger"
   if (b.recharge_credits < b.warning_threshold) return "warning"
   return "normal"
@@ -71,12 +72,12 @@ const tooltipText = computed(() => {
   }[b.source]
 
   if (level.value === "danger") {
-    return `余额不足！剩余 ${formatted.value} credits，请尽快前往 https://twitterapi.io/dashboard 续费\n更新时间：${fetched}（${sourceLabel}）`
+    return `余额不足！剩余 ${formatted.value} API units，请尽快前往 https://tweetapi.com/dashboard 续费\n更新时间：${fetched}（${sourceLabel}）`
   }
   if (level.value === "warning") {
-    return `余额偏低，剩余 ${formatted.value} credits，建议尽快续费\n更新时间：${fetched}（${sourceLabel}）`
+    return `余额偏低，剩余 ${formatted.value} API units，建议尽快续费\n更新时间：${fetched}（${sourceLabel}）`
   }
-  return `TwitterAPI.io 余额：${formatted.value} credits\n更新时间：${fetched}（${sourceLabel}）`
+  return `TweetAPI 余额：${formatted.value} API units\n更新时间：${fetched}（${sourceLabel}）`
 })
 
 onMounted(() => {

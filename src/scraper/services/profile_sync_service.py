@@ -6,7 +6,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from returns.result import Failure
+from returns.result import Failure, Success
 
 from src.scraper.client import TwitterClient
 
@@ -24,7 +24,7 @@ class ProfileSyncService:
 
         当抓取某个 username 返回 404 时调用此方法。
         如果数据库中有该用户的 platform_user_id，则通过
-        batch_info_by_ids API 查询最新 username。
+        TweetAPI ``/user/by-ids``（只读 username 的稀疏来源）查询最新 username。
 
         Returns:
             str | None: 新的 username，或 None（无法检测/修复）
@@ -42,7 +42,7 @@ class ProfileSyncService:
                 )
                 return None
 
-            # 调用 batch_info_by_ids 查询最新用户信息
+            # 调用 by-ids 查询最新用户信息（改名检测只读 username）
             user_info_result = await self._client.fetch_user_info_by_ids(
                 [follow.platform_user_id]
             )
@@ -90,36 +90,30 @@ class ProfileSyncService:
     async def sync_user_profiles(self, usernames: list[str]) -> None:
         """同步用户档案信息。
 
-        从数据库查询指定用户名对应的 platform_user_id，
-        然后批量调用 TwitterAPI.io 获取完整档案信息并持久化。
+        按用户名批量调用 TweetAPI ``/user/by-usernames`` 获取完整档案并持久化；
+        不使用稀疏的 by-ids 结果当完整档案。
 
         Args:
             usernames: 刚完成抓取的用户名列表
         """
         try:
-            from src.data_layer.provider import get_follows_repo, get_profile_repo
+            from src.data_layer.provider import get_profile_repo
             from src.preference.domain.models import XUserProfile
 
-            config_repo = get_follows_repo()
-
-            # 查询这些用户名对应的 platform_user_id
-            user_ids: list[str] = []
-            for username in usernames:
-                follow = await config_repo.get_follow_by_username(username)
-                if follow and follow.platform_user_id:
-                    user_ids.append(follow.platform_user_id)
-
-            if not user_ids:
-                logger.debug("档案同步: 无可用 platform_user_id，跳过")
+            cleaned = [u.strip() for u in usernames if u and u.strip()]
+            if not cleaned:
+                logger.debug("档案同步: 用户名为空，跳过")
                 return
 
-            # 批量获取用户信息
-            result = await self._client.fetch_user_info_by_ids(user_ids)
+            # 完整档案来源：by-usernames（客户端按 <=100 分批）
+            result = await self._client.fetch_user_profiles_by_usernames(cleaned)
 
-            if isinstance(result, Failure):
+            if not isinstance(result, Success):
                 logger.warning(
                     "档案同步: API 调用失败: %s",
-                    result.failure().message,
+                    result.failure().message
+                    if isinstance(result, Failure)
+                    else f"非 Success 结果: {type(result)}",
                 )
                 return
 

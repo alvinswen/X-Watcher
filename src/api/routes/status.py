@@ -46,6 +46,7 @@ class StatusOverviewResponse(BaseModel):
 
 
 class TwitterBalanceResponse(UTCDatetimeModel):
+    # Q-03=A：对外字段名保留 recharge_credits；值为 TweetAPI data.availableUnits
     recharge_credits: int | None
     fetched_at: datetime | None
     source: str  # "live" | "cache" | "stale" | "error"
@@ -96,9 +97,10 @@ async def get_status_overview(
 @router.get(
     "/twitter-balance",
     response_model=TwitterBalanceResponse,
-    summary="TwitterAPI.io 账户余额",
+    summary="TweetAPI 账户余额（API units）",
     description=(
-        "查询 TwitterAPI.io 账户剩余 credits。结果默认缓存 10 分钟，"
+        "查询 TweetAPI 账户可用 API units（data.availableUnits，字段名 recharge_credits "
+        "为兼容保留）。结果默认缓存 10 分钟，"
         "可通过 ?force=true 强制刷新。响应同时返回前端用于变色判断的告警阈值。"
     ),
 )
@@ -106,7 +108,7 @@ async def get_twitter_balance(
     force: bool = False,
     current_user: UserDomain = Depends(get_current_user),
 ) -> TwitterBalanceResponse:
-    """获取 TwitterAPI.io 账户余额。"""
+    """获取 TweetAPI 账户余额（API units，字段名兼容保留 recharge_credits）。"""
     from src.scraper.account_info_service import get_account_info_service
 
     service = get_account_info_service()
