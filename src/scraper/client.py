@@ -5,8 +5,10 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
+from functools import partial
 from typing import Any, TypeVar
 
 import httpx
@@ -167,8 +169,240 @@ def _extract_full_text(tweet_obj: dict[str, Any]) -> str | None:
     return max(candidates, key=len)
 
 
+def _normalize_tweetapi_profile(
+    user: dict[str, Any], *, minimal: bool = False
+) -> dict[str, Any]:
+    """把 TweetAPI 用户对象归一成 ``XUserProfile.from_api_response`` 读取的旧 camelCase 键。
+
+    ``XUserProfile.from_api_response`` 仍按旧字段名读取（领域模型不改），所以供应商
+    字段差异只在这里消化。已经是旧 camelCase 形状的对象原样返回（旧 fixture 参照）。
+    """
+    if not isinstance(user, dict):
+        return {}
+
+    # 旧 TwitterAPI.io 形状（或已归一化）：原样返回；minimal 时只保留改名需要的键。
+    if "userName" in user or "followers" in user:
+        if not minimal:
+            return user
+        keep = ("id", "userName", "name", "profilePicture", "isBlueVerified", "verifiedType")
+        return {key: user[key] for key in keep if key in user}
+
+    raw_id = user.get("id")
+    normalized: dict[str, Any] = {
+        "id": str(raw_id) if raw_id is not None else "",
+        "userName": user.get("username") or "",
+        "name": user.get("name"),
+        "profilePicture": user.get("avatar") or user.get("profilePicture"),
+        "coverPicture": user.get("banner") or user.get("coverPicture"),
+        "description": user.get("bio") or user.get("description"),
+        "location": user.get("location"),
+        "followers": user.get("followerCount"),
+        "following": user.get("followingCount"),
+        "statusesCount": user.get("tweetCount"),
+        "favouritesCount": (
+            user.get("favoritesCount")
+            if user.get("favoritesCount") is not None
+            else user.get("favouritesCount")
+        ),
+        "mediaCount": user.get("mediaCount"),
+        "createdAt": user.get("createdAt"),
+        "isBlueVerified": user.get("isBlueVerified", False),
+        "verifiedType": user.get("verifiedType"),
+        "isAutomated": user.get("isAutomated", False),
+        "possiblySensitive": user.get("possiblySensitive", False),
+        "pinnedTweetIds": user.get("pinnedTweetIds"),
+        "unavailable": user.get("isUnavailable", user.get("unavailable", False)),
+        "unavailableReason": user.get("unavailableReason"),
+    }
+    if minimal:
+        keep = ("id", "userName", "name", "profilePicture", "isBlueVerified", "verifiedType")
+        return {key: normalized.get(key) for key in keep}
+    return normalized
+
+
+def _normalize_tweetapi_media(media_list: Any) -> list[dict[str, Any]]:
+    """把 TweetAPI media 数组映射成内部 ``includes.media`` 形状。"""
+    if not isinstance(media_list, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for media in media_list:
+        if not isinstance(media, dict):
+            continue
+        media_key = media.get("key") or media.get("media_key")
+        if media_key is None:
+            continue
+        result.append({
+            "media_key": str(media_key),
+            "type": media.get("type", "photo"),
+            "url": media.get("url"),
+            "preview_image_url": media.get("thumbnailUrl") or media.get("preview_image_url"),
+            "width": media.get("width"),
+            "height": media.get("height"),
+            "alt_text": media.get("altText") or media.get("alt_text"),
+        })
+    return result
+
+
+def _is_tweetapi_response(response_data: dict[str, Any]) -> bool:
+    """判断响应是否为新 TweetAPI 形状（``data`` 是推文数组）。"""
+    data = response_data.get("data")
+    if not isinstance(data, list):
+        return False
+    if isinstance(response_data.get("pagination"), dict):
+        return True
+    for tweet in data:
+        if isinstance(tweet, dict) and (
+            "createdAt" in tweet
+            or "author" in tweet
+            or "quotedTweet" in tweet
+            or "retweetedTweet" in tweet
+            or "replyTo" in tweet
+        ):
+            return True
+    return False
+
+
+def _extract_tweetapi_users(payload: Any) -> list[dict[str, Any]]:
+    """从 TweetAPI 用户响应里取出用户数组（兼容 data / users 两种外包装）。"""
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        for key in ("users", "results"):
+            found = data.get(key)
+            if isinstance(found, list):
+                return [item for item in found if isinstance(item, dict)]
+    for key in ("users", "results"):
+        found = payload.get(key)
+        if isinstance(found, list):
+            return [item for item in found if isinstance(item, dict)]
+    return []
+
+
+def _convert_tweetapi_response(response_data: dict[str, Any]) -> dict[str, Any]:
+    """把 TweetAPI 推文响应转成内部标准形状 ``data`` / ``includes`` / ``next_cursor``。"""
+    tweets_array = response_data.get("data", [])
+    if not isinstance(tweets_array, list):
+        tweets_array = []
+
+    tweets_data: list[dict[str, Any]] = []
+    users_map: dict[str, dict[str, Any]] = {}
+    all_media: list[dict[str, Any]] = []
+
+    for tweet in tweets_array:
+        if not isinstance(tweet, dict):
+            continue
+
+        raw_id = tweet.get("id")
+        standard_tweet: dict[str, Any] = {
+            "id": str(raw_id) if raw_id is not None else None,
+            "text": tweet.get("text") or "",
+            "created_at": tweet.get("createdAt") or tweet.get("created_at"),
+        }
+
+        # 引用关系：优先级 retweeted > quoted > replied_to（沿用旧适配层语义）
+        referenced_tweets: list[dict[str, Any]] = []
+        referenced_text: str | None = None
+        referenced_media: list[dict[str, Any]] | None = None
+        referenced_author_username: str | None = None
+
+        retweeted = tweet.get("retweetedTweet")
+        quoted = tweet.get("quotedTweet")
+        reply_to = tweet.get("replyTo")
+        nested: dict[str, Any] | None = None
+        reference_type: str | None = None
+        if isinstance(retweeted, dict) and retweeted.get("id") is not None:
+            nested, reference_type = retweeted, "retweeted"
+        elif isinstance(quoted, dict) and quoted.get("id") is not None:
+            nested, reference_type = quoted, "quoted"
+        else:
+            reply_id = None
+            if isinstance(reply_to, dict):
+                reply_id = reply_to.get("tweetId") or reply_to.get("id")
+            elif isinstance(reply_to, str):
+                reply_id = reply_to
+            if reply_id is not None:
+                referenced_tweets.append({"type": "replied_to", "id": str(reply_id)})
+
+        if nested is not None and reference_type is not None:
+            referenced_tweets.append({"type": reference_type, "id": str(nested["id"])})
+            referenced_text = nested.get("text")
+            nested_media = _normalize_tweetapi_media(nested.get("media"))
+            if nested_media:
+                referenced_media = nested_media
+            nested_author = nested.get("author")
+            if isinstance(nested_author, dict):
+                referenced_author_username = nested_author.get("username")
+
+        if referenced_tweets:
+            standard_tweet["referenced_tweets"] = referenced_tweets
+        if referenced_text:
+            standard_tweet["referenced_tweet_text"] = referenced_text
+        if referenced_media:
+            standard_tweet["referenced_tweet_media"] = referenced_media
+        if referenced_author_username:
+            standard_tweet["referenced_tweet_author_username"] = referenced_author_username
+
+        # 媒体
+        main_media = _normalize_tweetapi_media(tweet.get("media"))
+        if main_media:
+            standard_tweet["attachments"] = {
+                "media_keys": [m["media_key"] for m in main_media]
+            }
+            all_media.extend(main_media)
+
+        # 作者
+        author = tweet.get("author")
+        if isinstance(author, dict) and author.get("id") is not None:
+            author_id = str(author["id"])
+            standard_tweet["author_id"] = author_id
+            users_map[author_id] = {
+                "id": author_id,
+                "username": author.get("username"),
+                "name": author.get("name"),
+                "numeric_id": author_id,
+            }
+
+        # Article 预览（零成本 Article 识别）；没有 article 时不写入该键
+        article = tweet.get("article")
+        if isinstance(article, dict):
+            standard_tweet["article"] = {
+                "title": article.get("title"),
+                "preview_text": article.get("previewText"),
+                "cover_media_img_url": article.get("coverImageUrl"),
+            }
+
+        tweets_data.append(standard_tweet)
+
+    standard_response: dict[str, Any] = {"data": tweets_data}
+    includes: dict[str, Any] = {}
+    if users_map:
+        includes["users"] = list(users_map.values())
+    if all_media:
+        includes["media"] = all_media
+    if includes:
+        standard_response["includes"] = includes
+
+    pagination = response_data.get("pagination")
+    next_cursor = pagination.get("nextCursor") if isinstance(pagination, dict) else None
+    if not next_cursor:
+        next_cursor = response_data.get("next_cursor")
+    if next_cursor:
+        standard_response["next_cursor"] = next_cursor
+
+    logger.info(f"TweetAPI 转换完成：{len(tweets_data)} 条推文")
+    return standard_response
+
+
 def _convert_twitterapi_response(response_data: dict[str, Any]) -> dict[str, Any]:
     """Convert a TwitterAPI.io response to the internal Twitter v2 shape."""
+    if _is_tweetapi_response(response_data):
+        return _convert_tweetapi_response(response_data)
+
     tweets_array = None
 
     # 检查是否是 TwitterAPI.io 嵌套格式
@@ -335,15 +569,28 @@ class TwitterClientError(Exception):
     表示客户端操作失败的基本异常类。
     """
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        *,
+        category: str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         """初始化错误。
 
         Args:
             message: 错误消息
             status_code: HTTP 状态码（如果有）
+            category: 错误分类（auth / quota_exhausted / subscription_inactive /
+                rate_limited / search_busy / invalid_request / not_found /
+                server_error / timeout / network_error / data_error）
+            retry_after: 供应商 Retry-After 秒数（如果有）
         """
         self.message = message
         self.status_code = status_code
+        self.category = category
+        self.retry_after = retry_after
         super().__init__(message)
 
 
@@ -375,6 +622,9 @@ class TwitterClient:
     # 不应重试的状态码
     NON_RETRYABLE_STATUS_CODES = {401, 403, 404, 422}
 
+    # username -> numeric user id 的进程内缓存（仅实例级，不落盘）
+    _USER_ID_CACHE_TTL_SECONDS = 3600
+
     def __init__(
         self,
         max_retries: int = DEFAULT_MAX_RETRIES,
@@ -398,6 +648,7 @@ class TwitterClient:
         self._max_delay = max_delay
         self._timeout = timeout
         self._client: httpx.AsyncClient | None = None
+        self._user_id_cache: dict[str, tuple[str, float]] = {}
 
     async def __aenter__(self) -> "TwitterClient":
         """进入上下文管理器。"""
@@ -426,6 +677,103 @@ class TwitterClient:
             await self._client.aclose()
             self._client = None
 
+    @staticmethod
+    def _extract_error_code(response: httpx.Response) -> str | None:
+        """从错误响应 body 读取 TweetAPI 的 ``code``（没有则 None）。"""
+        try:
+            body = response.json()
+        except Exception:
+            return None
+        if not isinstance(body, dict):
+            return None
+        candidates: list[Any] = [body.get("code"), body.get("errorCode")]
+        error = body.get("error")
+        if isinstance(error, dict):
+            candidates.extend([error.get("code"), error.get("errorCode")])
+        elif isinstance(error, str):
+            candidates.append(error)
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip().upper()
+        return None
+
+    @staticmethod
+    def _parse_retry_after(response: httpx.Response) -> float | None:
+        """解析 Retry-After（只接受正数秒）；无法解析时返回 None 用原退避。"""
+        try:
+            raw = response.headers.get("Retry-After")
+        except Exception:
+            return None
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    def _classify_http_error(
+        self,
+        status_code: int,
+        code: str | None,
+    ) -> tuple[str, bool, str]:
+        """返回 ``(category, retryable, message)``；错误分流唯一分类表。"""
+        normalized = (code or "").upper()
+
+        if status_code in (401, 403):
+            return (
+                "auth",
+                False,
+                f"API 错误 {status_code}: 凭证无效 - 请检查 TweetAPI API Key"
+                "（TWITTER_API_KEY / X-API-Key）",
+            )
+        if status_code == 404:
+            return ("not_found", False, "API 错误 404: 资源未找到")
+        if status_code in (400, 409, 422):
+            suffix = f"（{normalized}）" if normalized else ""
+            return (
+                "invalid_request",
+                False,
+                f"API 错误 {status_code}: 请求非法 - 请检查请求参数{suffix}",
+            )
+        if status_code == 429:
+            if normalized in {"QUOTA_EXHAUSTED", "API_KEY_QUOTA_EXHAUSTED"}:
+                return (
+                    "quota_exhausted",
+                    False,
+                    f"API 错误 429: 额度已耗尽（{normalized}）- "
+                    "请前往 TweetAPI 控制台充值或检查套餐",
+                )
+            if normalized == "SUBSCRIPTION_INACTIVE":
+                return (
+                    "subscription_inactive",
+                    False,
+                    f"API 错误 429: 订阅已失效或未生效（{normalized}）- "
+                    "请检查 TweetAPI 套餐/订阅",
+                )
+            return (
+                "rate_limited",
+                True,
+                f"API 错误 429: 请求过于频繁（{normalized or 'RATE_LIMITED'}）- 请稍后重试",
+            )
+        if status_code == 503 and normalized in {"SEARCH_BUSY", "SEARCH_UNAVAILABLE"}:
+            return (
+                "search_busy",
+                True,
+                f"API 错误 503: 搜索繁忙（{normalized}）- 请稍后重试",
+            )
+        if status_code >= 500:
+            return (
+                "server_error",
+                True,
+                f"API 错误 {status_code}: {self._get_error_message(status_code)}",
+            )
+        return (
+            "invalid_request",
+            False,
+            f"API 错误 {status_code}: {self._get_error_message(status_code)}",
+        )
+
     async def _request_with_retry(
         self,
         do_request: Callable[[], Awaitable[httpx.Response]],
@@ -434,7 +782,11 @@ class TwitterClient:
         max_retries: int,
         log_label: str,
     ) -> Result[_T, TwitterClientError]:
-        """Execute one HTTP request with the client's exponential backoff policy."""
+        """Execute one HTTP request with bounded retry policy.
+
+        新的分类表：401/403 凭证、429 额度/订阅永久失败不重试；429 临时限流与
+        503 搜索繁忙按 Retry-After 有界重试；其它 5xx/超时/网络错误沿用原指数退避。
+        """
         retry_count = 0
         current_delay = self._base_delay
 
@@ -446,12 +798,18 @@ class TwitterClient:
                 if status_code == 200:
                     return on_success(response)
 
-                if status_code in self.NON_RETRYABLE_STATUS_CODES:
-                    error_msg = self._get_error_message(status_code)
+                code = self._extract_error_code(response)
+                retry_after = self._parse_retry_after(response)
+                category, retryable, message = self._classify_http_error(
+                    status_code, code
+                )
+
+                if not retryable:
                     return Failure(
                         TwitterClientError(
-                            f"API 错误 {status_code}: {error_msg}",
+                            message,
                             status_code=status_code,
+                            category=category,
                         )
                     )
 
@@ -460,31 +818,42 @@ class TwitterClient:
                         TwitterClientError(
                             f"API 错误 {status_code}: 已达到最大重试次数",
                             status_code=status_code,
+                            category=category,
+                            retry_after=retry_after,
                         )
                     )
 
+                delay = retry_after if retry_after is not None else current_delay
                 logger.warning(
-                    "%s 请求失败 (状态码: %s), %.1f秒后重试 (%d/%d)",
+                    "%s 请求失败 (状态码: %s, code: %s, category: %s), "
+                    "%.1f秒后重试 (%d/%d)",
                     log_label,
                     status_code,
-                    current_delay,
+                    code,
+                    category,
+                    delay,
                     retry_count + 1,
                     max_retries,
                 )
-                await asyncio.sleep(current_delay)
-                current_delay = min(current_delay * 2, self._max_delay)
+                await asyncio.sleep(delay)
+                if retry_after is None:
+                    current_delay = min(current_delay * 2, self._max_delay)
                 retry_count += 1
 
             except httpx.TimeoutException as e:
                 if retry_count >= max_retries:
-                    return Failure(TwitterClientError(f"请求超时: {e}"))
+                    return Failure(
+                        TwitterClientError(f"请求超时: {e}", category="timeout")
+                    )
                 await asyncio.sleep(current_delay)
                 current_delay = min(current_delay * 2, self._max_delay)
                 retry_count += 1
 
             except httpx.NetworkError as e:
                 if retry_count >= max_retries:
-                    return Failure(TwitterClientError(f"网络错误: {e}"))
+                    return Failure(
+                        TwitterClientError(f"网络错误: {e}", category="network_error")
+                    )
                 await asyncio.sleep(current_delay)
                 current_delay = min(current_delay * 2, self._max_delay)
                 retry_count += 1
@@ -492,6 +861,66 @@ class TwitterClient:
             except Exception as e:
                 logger.exception("%s 未预期的错误: %s", log_label, e)
                 return Failure(TwitterClientError(f"未预期的错误: {e}"))
+
+    async def _resolve_user_id(
+        self, username: str
+    ) -> Result[str, TwitterClientError]:
+        """把用户名解析成 TweetAPI 时间线要求的数字 user id。
+
+        实例级进程内缓存（TTL 3600s，仅缓存 username → numeric id，不落盘）。
+        失败原样冒泡并保留 status_code（404 供改名检测使用）。
+        """
+        key = username.strip().lower()
+        now = time.monotonic()
+        cached = self._user_id_cache.get(key)
+        if cached is not None and cached[1] > now:
+            return Success(cached[0])
+
+        self._ensure_client()
+        assert self._client is not None
+        http_client = self._client
+
+        def on_success(
+            response: httpx.Response,
+        ) -> Result[str, TwitterClientError]:
+            try:
+                response_data = response.json()
+            except Exception as exc:
+                return Failure(
+                    TwitterClientError(
+                        f"响应处理失败: {exc}", category="data_error"
+                    )
+                )
+            if not isinstance(response_data, dict):
+                return Failure(
+                    TwitterClientError("响应格式错误: 期望 dict", category="data_error")
+                )
+            data = response_data.get("data")
+            user_id = data.get("id") if isinstance(data, dict) else None
+            if user_id is None:
+                user_id = response_data.get("id")
+            if user_id is None or str(user_id).strip() == "":
+                return Failure(
+                    TwitterClientError(
+                        "用户档案响应缺少 data.id", category="data_error"
+                    )
+                )
+            return Success(str(user_id))
+
+        result = await self._request_with_retry(
+            lambda: http_client.get(
+                "/user/by-username", params={"username": username}
+            ),
+            on_success,
+            max_retries=self._max_retries,
+            log_label="resolve_user_id",
+        )
+        if isinstance(result, Success):
+            self._user_id_cache[key] = (
+                result.unwrap(),
+                time.monotonic() + self._USER_ID_CACHE_TTL_SECONDS,
+            )
+        return result
 
     async def fetch_user_tweets(
         self,
@@ -516,12 +945,13 @@ class TwitterClient:
                 TwitterClientError("用户名不能为空")
             )
 
-        # TwitterAPI.io 使用 /user/last_tweets 端点
-        # 参数名为 userName（不是 username）
-        params: dict[str, Any] = {
-            "userName": username,
-            "includeReplies": True,  # 包含回复
-        }
+        # TweetAPI 时间线只接受数字 userId，先解析（同实例内 TTL 缓存）
+        resolved = await self._resolve_user_id(username)
+        if isinstance(resolved, Failure):
+            return resolved
+        user_id = resolved.unwrap()
+
+        params: dict[str, Any] = {"userId": user_id}
 
         if cursor:
             params["cursor"] = cursor
@@ -532,7 +962,7 @@ class TwitterClient:
 
         # 执行带重试的请求
         return await self._fetch_with_retry(
-            "/user/last_tweets",
+            "/user/tweets-and-replies",
             params=params,
         )
 
@@ -592,7 +1022,7 @@ class TwitterClient:
         *,
         cursor: str | None = None,
     ) -> Result[dict[str, Any], TwitterClientError]:
-        """按查询串增量搜索推文（advanced_search 端点）。
+        """按查询串增量搜索推文（TweetAPI /search 端点）。
 
         Args:
             query: 已由 GroupPlanner 构造并通过白名单断言的查询串
@@ -606,13 +1036,13 @@ class TwitterClient:
         if not query or not query.strip():
             return Failure(TwitterClientError("查询串不能为空"))
 
-        params: dict[str, Any] = {"query": query, "queryType": "Latest"}
+        params: dict[str, Any] = {"query": query, "type": "Latest"}
         if cursor:
             params["cursor"] = cursor
 
         self._ensure_client()
         return await self._fetch_with_retry(
-            "/tweet/advanced_search",
+            "/search",
             params=params,
         )
 
@@ -622,7 +1052,8 @@ class TwitterClient:
     ) -> Result[dict[str, Any], TwitterClientError]:
         """获取推文关联的 X Article 内容。
 
-        调用 TwitterAPI.io 的 /article 端点。
+        调用 TweetAPI 的 /tweet/details 端点，读取 ``data.tweet.article``，
+        并适配成 ArticleFetchService 使用的旧版文章信封（contents / contentHtml）。
 
         Args:
             tweet_id: 推文 ID
@@ -637,7 +1068,7 @@ class TwitterClient:
         assert self._client is not None
         http_client = self._client
 
-        params = {"tweet_id": tweet_id}
+        params = {"tweetId": tweet_id}
 
         def on_success(
             response: httpx.Response,
@@ -649,10 +1080,30 @@ class TwitterClient:
                         f"响应格式错误: 期望 dict，实际 {type(response_data)}"
                     )
                 )
+            # TweetAPI 详情形状：data.tweet.article → 旧版文章信封
+            data = response_data.get("data")
+            tweet = data.get("tweet") if isinstance(data, dict) else None
+            if isinstance(tweet, dict):
+                article = tweet.get("article")
+                if not isinstance(article, dict):
+                    return Success({"article": None})
+                text = article.get("text")
+                contents = [{"text": text}] if text else []
+                return Success({
+                    "article": {
+                        "title": article.get("title"),
+                        "preview_text": article.get("previewText"),
+                        "cover_media_img_url": article.get("coverImageUrl"),
+                        "contents": contents,
+                        # 新 API 没有 HTML 来源；Q-05 未裁前只做空值占位，不编造
+                        "contentHtml": None,
+                    }
+                })
+            # 旧形状（以及已有测试里的参照 fixture）原样透传
             return Success(response_data)
 
         return await self._request_with_retry(
-            lambda: http_client.get("/article", params=params),
+            lambda: http_client.get("/tweet/details", params=params),
             on_success,
             max_retries=self._max_retries,
             log_label="fetch_article",
@@ -664,8 +1115,9 @@ class TwitterClient:
     ) -> Result[list[dict[str, Any]], TwitterClientError]:
         """根据 user_id 批量获取用户信息。
 
-        调用 TwitterAPI.io 的 /user/batch_info_by_ids 端点，
+        调用 TweetAPI 的 /user/by-ids 端点，只读取最小字段（id / userName / name 等），
         用于检测用户改名（通过永久 user_id 反查最新 username）。
+        完整档案绝不使用此端点（by-ids 只回稀疏数据）。
 
         Args:
             user_ids: 用户 ID 列表
@@ -692,14 +1144,16 @@ class TwitterClient:
                         f"响应格式错误: 期望 dict，实际 {type(response_data)}"
                     )
                 )
-            users = response_data.get("users", [])
-            return Success(users)
+            users = _extract_tweetapi_users(response_data)
+            return Success([
+                _normalize_tweetapi_profile(user, minimal=True) for user in users
+            ])
 
         return await self._request_with_retry(
-            lambda: http_client.get("/user/batch_info_by_ids", params=params),
+            lambda: http_client.get("/user/by-ids", params=params),
             on_success,
             max_retries=self._max_retries,
-            log_label="batch_info_by_ids",
+            log_label="fetch_user_info_by_ids",
         )
 
     async def fetch_user_info_by_username(
@@ -717,60 +1171,141 @@ class TwitterClient:
         def on_success(
             response: httpx.Response,
         ) -> Result[dict[str, Any], TwitterClientError]:
-            response_data = response.json()
+            try:
+                response_data = response.json()
+            except Exception as exc:
+                return Failure(
+                    TwitterClientError(f"响应处理失败: {exc}", category="data_error")
+                )
             if not isinstance(response_data, dict):
                 return Failure(
                     TwitterClientError(
                         f"响应格式错误: 期望 dict，实际 {type(response_data)}"
                     )
                 )
-            if response_data.get("status") != "success":
+            if response_data.get("status") not in (None, "success"):
                 return Failure(
                     TwitterClientError(str(response_data.get("msg") or "用户档案查询失败"))
                 )
             data = response_data.get("data")
             if not isinstance(data, dict):
                 return Failure(TwitterClientError("响应格式错误: data 不是 dict"))
-            return Success(data)
+            normalized = _normalize_tweetapi_profile(data)
+            user_id = normalized.get("id")
+            if user_id and normalized.get("userName"):
+                self._user_id_cache[username.strip().lower()] = (
+                    str(user_id),
+                    time.monotonic() + self._USER_ID_CACHE_TTL_SECONDS,
+                )
+            return Success(normalized)
 
         return await self._request_with_retry(
-            lambda: http_client.get("/user/info", params={"userName": username}),
+            lambda: http_client.get(
+                "/user/by-username", params={"username": username}
+            ),
             on_success,
             max_retries=self._max_retries,
             log_label="fetch_user_info_by_username",
         )
 
+    async def fetch_user_profiles_by_usernames(
+        self,
+        usernames: list[str],
+    ) -> Result[list[dict[str, Any]], TwitterClientError]:
+        """按用户名批量获取完整档案（TweetAPI /user/by-usernames）。
+
+        每次请求最多 100 个用户名（客户端按 100 分批并在批间合并结果）。
+        某一批失败时记录日志并继续后续批次；全部失败才返回 Failure。
+        """
+        cleaned = [u.strip() for u in usernames if u and u.strip()]
+        if not cleaned:
+            return Failure(TwitterClientError("usernames 不能为空"))
+
+        self._ensure_client()
+        assert self._client is not None
+        http_client = self._client
+
+        all_users: list[dict[str, Any]] = []
+        last_error: TwitterClientError | None = None
+
+        for start in range(0, len(cleaned), 100):
+            batch = cleaned[start:start + 100]
+
+            def on_success(
+                response: httpx.Response,
+            ) -> Result[list[dict[str, Any]], TwitterClientError]:
+                try:
+                    raw = response.json()
+                except Exception as exc:
+                    return Failure(
+                        TwitterClientError(
+                            f"响应处理失败: {exc}", category="data_error"
+                        )
+                    )
+                users = _extract_tweetapi_users(raw)
+                return Success([
+                    _normalize_tweetapi_profile(user) for user in users
+                ])
+
+            result = await self._request_with_retry(
+                partial(
+                    http_client.get,
+                    "/user/by-usernames",
+                    params={"usernames": ",".join(batch)},
+                ),
+                on_success,
+                max_retries=self._max_retries,
+                log_label="fetch_user_profiles_by_usernames",
+            )
+            if isinstance(result, Failure):
+                last_error = result.failure()
+                logger.warning(
+                    "批量档案批次失败 (start=%d, size=%d): %s",
+                    start,
+                    len(batch),
+                    last_error.message,
+                )
+                continue
+            all_users.extend(result.unwrap())
+
+        if not all_users and last_error is not None:
+            return Failure(last_error)
+        return Success(all_users)
+
     async def fetch_account_info(
         self,
     ) -> Result[dict[str, Any], TwitterClientError]:
-        """查询 TwitterAPI.io 账户信息（剩余 credits）。
+        """查询 TweetAPI 账户用量（免费).
 
-        调用 https://api.twitterapi.io/oapi/my/info 接口，返回
-        ``{"recharge_credits": <int>}``。该接口位于 ``/oapi`` 子路径，
-        与默认 ``base_url=/twitter`` 不同，因此使用绝对 URL 调用。
-
-        由于该方法主要用于"余额监控"场景且自身可能消耗 credits，
-        重试次数比常规抓取更克制（仅 2 次），且不参与熔断器统计——
-        余额查询失败不应影响主抓取链路的熔断决策。
+        调用 ``{base_url}/account/usage``（免费、不耗 API unit），成功时返回
+        ``data`` 子对象（含 availableUnits / plan / payg / rateLimit）。
+        重试次数比常规抓取更克制（仅 2 次），且不参与熔断器统计。
         """
         self._ensure_client()
         assert self._client is not None
         http_client = self._client
 
-        url = "https://api.twitterapi.io/oapi/my/info"
+        url = f"{self._base_url.rstrip('/')}/account/usage"
         max_retries = 2
 
         def on_success(
             response: httpx.Response,
         ) -> Result[dict[str, Any], TwitterClientError]:
-            response_data = response.json()
+            try:
+                response_data = response.json()
+            except Exception as exc:
+                return Failure(
+                    TwitterClientError(f"响应处理失败: {exc}", category="data_error")
+                )
             if not isinstance(response_data, dict):
                 return Failure(
                     TwitterClientError(
                         f"响应格式错误: 期望 dict，实际 {type(response_data)}"
                     )
                 )
-            return Success(response_data)
+            data = response_data.get("data")
+            # 新形状返回 data 子对象；旧参照/空载荷时保持原样透传
+            return Success(data if isinstance(data, dict) else response_data)
 
         return await self._request_with_retry(
             lambda: http_client.get(url),

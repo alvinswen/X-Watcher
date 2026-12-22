@@ -17,6 +17,16 @@ def _response(payload: object) -> Mock:
     return response
 
 
+@pytest.fixture(autouse=True)
+def _stub_resolve_user_id(monkeypatch):
+    """补数字 ID 解析 stub；不改既有断言。"""
+
+    async def _fake_resolve(self, username):
+        return Success("123456")
+
+    monkeypatch.setattr(TwitterClient, "_resolve_user_id", _fake_resolve)
+
+
 @pytest.mark.asyncio
 async def test_tc_build_436_only_tweet_fetch_uses_circuit_breaker(
     test_settings,

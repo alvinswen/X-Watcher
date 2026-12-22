@@ -13,6 +13,16 @@ from returns.result import Failure, Success
 from src.scraper.client import TwitterClient
 
 
+@pytest.fixture(autouse=True)
+def _stub_resolve_user_id(monkeypatch):
+    """旧用例只看既有重试/转换语义；数字 ID 解析由迁移新测试单独覆盖。"""
+
+    async def _fake_resolve(self, username):
+        return Success("123456")
+
+    monkeypatch.setattr(TwitterClient, "_resolve_user_id", _fake_resolve)
+
+
 class TestTwitterClient:
     """TwitterClient 测试类。"""
 
@@ -76,7 +86,7 @@ class TestTwitterClient:
     async def test_fetch_user_tweets_params_exclude_limit(
         self, client, mock_httpx_client
     ):
-        """请求参数保持 userName，且不向上游发送 limit。"""
+        """请求参数改为数字 userId，且不向上游发送 limit/includeReplies。"""
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.json.return_value = {"data": [], "includes": {"users": []}}
@@ -90,8 +100,8 @@ class TestTwitterClient:
 
         call_args = mock_httpx_client.get.call_args
         params = call_args[1]["params"]
-        assert params["userName"] == "testuser"
-        assert params["includeReplies"] is True
+        assert params["userId"] == "123456"
+        assert "includeReplies" not in params
         assert "limit" not in params
 
     @pytest.mark.asyncio
@@ -863,10 +873,15 @@ class TestFetchArticle:
         mock_response.status_code = 200
         mock_response.json.return_value = {
             "data": {
-                "title": "My Article",
-                "content": "Full article content...",
-                "previewText": "Preview...",
-                "coverImageUrl": "https://example.com/cover.jpg",
+                "tweet": {
+                    "id": "12345",
+                    "article": {
+                        "title": "My Article",
+                        "text": "Full article content...",
+                        "previewText": "Preview...",
+                        "coverImageUrl": "https://example.com/cover.jpg",
+                    },
+                }
             }
         }
         mock_httpx_client.get.return_value = mock_response
@@ -876,12 +891,17 @@ class TestFetchArticle:
 
         assert isinstance(result, Success)
         data = result.unwrap()
-        assert data["data"]["title"] == "My Article"
+        article = data["article"]
+        assert article["title"] == "My Article"
+        assert article["contents"] == [{"text": "Full article content..."}]
+        assert article["preview_text"] == "Preview..."
+        assert article["cover_media_img_url"] == "https://example.com/cover.jpg"
+        assert article["contentHtml"] is None
 
-        # 验证 API 调用参数（修正后的端点和参数名）
+        # 验证 API 调用参数（TweetAPI 详情端点）
         call_kwargs = mock_httpx_client.get.call_args
-        assert call_kwargs[0][0] == "/article"
-        assert call_kwargs[1]["params"]["tweet_id"] == "12345"
+        assert call_kwargs[0][0] == "/tweet/details"
+        assert call_kwargs[1]["params"]["tweetId"] == "12345"
 
     @pytest.mark.asyncio
     async def test_fetch_article_empty_tweet_id(self, client):
