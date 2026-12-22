@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
+from functools import partial
 from typing import Any, TypeVar
 
 import httpx
@@ -1247,7 +1248,8 @@ class TwitterClient:
                 ])
 
             result = await self._request_with_retry(
-                lambda batch=batch: http_client.get(
+                partial(
+                    http_client.get,
                     "/user/by-usernames",
                     params={"usernames": ",".join(batch)},
                 ),
