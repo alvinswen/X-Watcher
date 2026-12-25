@@ -47,12 +47,12 @@ export interface ConfigValidateResponse {
   database: ServiceValidation
 }
 
-/** TwitterAPI.io 余额响应 */
+/** TweetAPI 余额响应（字段名兼容旧契约，Q-03 未裁前不改名） */
 export interface TwitterBalanceResponse {
   recharge_credits: number | null
   fetched_at: string | null
   source: "live" | "cache" | "stale" | "error"
   error: string | null
-  warning_threshold: number
-  danger_threshold: number
+  warning_threshold: number | null
+  danger_threshold: number | null
 }

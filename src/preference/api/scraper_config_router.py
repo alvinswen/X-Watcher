@@ -253,36 +253,36 @@ async def sync_user_profiles(
 ) -> SyncProfilesResponse:
     """手动触发用户档案同步。
 
-    查询所有有 platform_user_id 的活跃关注账号，
-    批量调用 TwitterAPI.io 获取最新档案信息并更新缓存。
+    取所有活跃关注账号的 username，
+    按用户名批量调用 TweetAPI ``/user/by-usernames`` 获取完整档案并更新缓存。
     """
     from src.data_layer.provider import get_profile_repo
     from src.preference.domain.models import XUserProfile
     from src.scraper.client import TwitterClient
 
     try:
-        # 获取所有有 platform_user_id 的活跃 follows
+        # 获取所有活跃 follows 的 username（完整档案来源用 username）
         config_repo = get_follows_repo()
         follows = await config_repo.get_all_follows(include_inactive=False)
-        user_ids = [f.platform_user_id for f in follows if f.platform_user_id]
+        usernames = [f.username for f in follows if f.username]
 
-        if not user_ids:
+        if not usernames:
             return SyncProfilesResponse(
                 synced=0,
-                message="没有可同步的账号（无 platform_user_id）",
+                message="没有可同步的账号（无 username）",
             )
 
-        # 调用 API 获取用户信息(async with 确保 fetch_user_info_by_ids 抛出异常时
+        # 调用 API 获取完整档案（async with 确保抛出异常时
         # 连接仍被释放,修复此前 close() 未受 try/finally 保护的连接泄漏,CHG-032 目标 3)
         async with TwitterClient() as client:
-            result = await client.fetch_user_info_by_ids(user_ids)
+            result = await client.fetch_user_profiles_by_usernames(usernames)
 
         from returns.result import Failure
 
         if isinstance(result, Failure):
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"TwitterAPI.io 调用失败: {result.failure().message}",
+                detail=f"TweetAPI 调用失败: {result.failure().message}",
             )
 
         users_data = result.unwrap()

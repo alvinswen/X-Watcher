@@ -152,7 +152,7 @@ def _build_env_content(
         "",
         "# X 平台 API 配置",
         f"TWITTER_API_KEY={twitter_api_key}",
-        "TWITTER_BASE_URL=https://api.twitterapi.io/twitter",
+        "TWITTER_BASE_URL=https://api.tweetapi.com/tw-v2",
         "",
         "# 抓取器配置",
         "SCRAPER_LIMIT=30",

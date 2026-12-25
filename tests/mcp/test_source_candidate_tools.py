@@ -133,8 +133,8 @@ async def test_candidate_sample_persists_21_field_profile_fixture(tmp_path):
 @pytest.mark.asyncio
 async def test_twitter_client_username_profile_adapter_returns_data_object(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path.endswith("/user/info")
-        assert request.url.params["userName"] == "candidatea"
+        assert request.url.path.endswith("/user/by-username")
+        assert request.url.params["username"] == "candidatea"
         return httpx.Response(
             200,
             json={"status": "success", "msg": "ok", "data": _PROFILE_FIXTURE},

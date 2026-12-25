@@ -203,9 +203,13 @@ class TestCHG032ProfileAndTimeRange:
         from src.preference.api.scraper_config_router import sync_user_profiles
 
         repo = Mock()
-        repo.get_all_follows = AsyncMock(return_value=[Mock(platform_user_id="uid-1")])
+        repo.get_all_follows = AsyncMock(
+            return_value=[Mock(platform_user_id="uid-1", username="alice")]
+        )
         client = Mock()
-        client.fetch_user_info_by_ids = AsyncMock(side_effect=RuntimeError("fetch failed"))
+        client.fetch_user_profiles_by_usernames = AsyncMock(
+            side_effect=RuntimeError("fetch failed")
+        )
         manager = Mock()
         manager.__aenter__ = AsyncMock(return_value=client)
         manager.__aexit__ = AsyncMock(return_value=None)
@@ -254,9 +258,11 @@ class TestCHG032ProfileAndTimeRange:
         from src.preference.api.scraper_config_router import sync_user_profiles
 
         repo = Mock()
-        repo.get_all_follows = AsyncMock(return_value=[Mock(platform_user_id="uid-1")])
+        repo.get_all_follows = AsyncMock(
+            return_value=[Mock(platform_user_id="uid-1", username="alice")]
+        )
         client = Mock()
-        client.fetch_user_info_by_ids = AsyncMock(return_value=Success([]))
+        client.fetch_user_profiles_by_usernames = AsyncMock(return_value=Success([]))
         manager = Mock()
         manager.__aenter__ = AsyncMock(return_value=client)
         manager.__aexit__ = AsyncMock(return_value=None)
@@ -268,4 +274,5 @@ class TestCHG032ProfileAndTimeRange:
 
         assert result.synced == 0
         assert result.message == "API 返回空结果"
+        client.fetch_user_profiles_by_usernames.assert_awaited_once_with(["alice"])
         manager.__aexit__.assert_awaited_once()
